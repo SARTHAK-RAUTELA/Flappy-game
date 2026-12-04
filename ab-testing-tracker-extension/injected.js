@@ -405,20 +405,38 @@
     // re-hooked automatically.
     // NOTE: var expression (not function declaration) — function declarations
     // inside try blocks are a syntax error in strict mode.
+    // FIX 13: Once Convert starts it replaces _conv_q with its own handler
+    // object whose push() actually sends conversions. We must call THAT push,
+    // not the generic Array.prototype.push — otherwise the command is only
+    // stored on the object, Convert never sees it, and manual conversions
+    // (triggerConversion / pushRevenue / sendRevenue) are silently lost while
+    // the extension is installed. Pass every argument through and return
+    // Convert's own return value so the hook is fully transparent.
     var hookConvQ = function (q) {
-      if (!q || q.__abPushHooked) return;
-      q.__abPushHooked = true;
-      var origPush = Array.prototype.push.bind(q);
-      q.push = function (cmd) {
-        try {
-          if (Array.isArray(cmd) && cmd[0] === 'triggerConversion') {
-            var gId   = cmd[1];
-            var gName = getConvertGoalName(gId) || ('Convert Goal ' + gId);
-            recordGoal('Convert', gId, gName);
-          }
-        } catch (e) {}
-        return origPush(cmd);
-      };
+      if (!q || (typeof q !== 'object' && typeof q !== 'function') || q.__abPushHooked) return;
+      try {
+        var origPush = (typeof q.push === 'function') ? q.push : Array.prototype.push;
+        var wrapped = function () {
+          try {
+            for (var i = 0; i < arguments.length; i++) {
+              var cmd = arguments[i];
+              if (Array.isArray(cmd) && cmd[0] === 'triggerConversion') {
+                var gId   = cmd[1];
+                var gName = getConvertGoalName(gId) || ('Convert Goal ' + gId);
+                recordGoal('Convert', gId, gName);
+              }
+            }
+          } catch (e) {}
+          return origPush.apply(q, arguments);
+        };
+        q.push = wrapped;
+        // Only mark as hooked if the assignment took effect
+        // (push may be non-writable on some handler objects).
+        if (q.push === wrapped) q.__abPushHooked = true;
+      } catch (e) {
+        // Strict mode throws on non-writable push — never let a hook failure
+        // propagate into Convert's own `window._conv_q = handler` assignment.
+      }
     };
 
     try {
@@ -896,7 +914,7 @@
       // ── 4. Hook optimizely.push — catches manual trackEvent calls ──────────────
       if (!optly.__abPushHooked) {
         optly.__abPushHooked = true;
-        var origPush = optly.push.bind(optly);
+        var origPush = optly.push;
         optly.push = function (payload) {
           try {
             if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
@@ -914,7 +932,7 @@
               }
             }
           } catch (e) {}
-          return origPush(payload);
+          return origPush.apply(optly, arguments);
         };
       }
 
@@ -1242,13 +1260,22 @@
     try {
       if (Array.isArray(window.VWO) && !window.VWO.__abQueueHooked) {
         window.VWO.__abQueueHooked = true;
-        var origVwoPush = Array.prototype.push.bind(window.VWO);
-        window.VWO.push = function (cmd) {
-          if (Array.isArray(cmd) && cmd[0] === 'track.goal') {
-            var gName = getVWOGoalName('', cmd[1]) || ('VWO Goal ' + cmd[1]);
-            recordGoal('VWO', cmd[1], gName, 'tracked');
-          }
-          return origVwoPush(cmd);
+        // Same fix as Convert (FIX 13): keep the queue's OWN push. VWO's
+        // library may install a custom push on this array — using the generic
+        // Array.prototype.push would bypass it and swallow the goal.
+        var vwoQ = window.VWO;
+        var origVwoPush = (typeof vwoQ.push === 'function') ? vwoQ.push : Array.prototype.push;
+        vwoQ.push = function () {
+          try {
+            for (var i = 0; i < arguments.length; i++) {
+              var cmd = arguments[i];
+              if (Array.isArray(cmd) && cmd[0] === 'track.goal') {
+                var gName = getVWOGoalName('', cmd[1]) || ('VWO Goal ' + cmd[1]);
+                recordGoal('VWO', cmd[1], gName, 'tracked');
+              }
+            }
+          } catch (e) {}
+          return origVwoPush.apply(vwoQ, arguments);
         };
       }
     } catch (e) {}
